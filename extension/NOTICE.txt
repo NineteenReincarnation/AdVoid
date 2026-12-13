@@ -1,0 +1,25 @@
+EasyList, EasyPrivacy, EasyList China
+The EasyList authors (https://easylist.to/) and EasyList China contributors
+https://github.com/easylist/easylistchina/
+https://easylist.to/pages/licence.html
+These bundled filter texts are unmodified snapshots from the URLs below.
+Creative Commons Attribution-ShareAlike 3.0 Unported
+https://creativecommons.org/licenses/by-sa/3.0/
+See CC-BY-SA-3.0.txt. The generated filter data is a subset translated to
+Chrome declarativeNetRequest rules and CSS selectors under the same license.
+https://easylist.to/easylist/easylist.txt
+https://easylist.to/easylist/easyprivacy.txt
+https://easylist-downloads.adblockplus.org/easylistchina.txt
+UI foundation: Hydrogen UI, hydrogen.css from the user-specified local skill.
+
+Fanboy’s Annoyance List — The EasyList authors (https://easylist.to/)
+https://easylist.to/easylist/fanboy-annoyance.txt
+Unmodified snapshot, same CC BY-SA 3.0 license as above. Only selected cosmetic rules are used.
+
+Optional remote subscriptions (not bundled): HaGeZi DNS blocklists, GPL-3.0
+https://github.com/hagezi/dns-blocklists
+https://github.com/hagezi/dns-blocklists/blob/main/LICENSE
+Optional segment data by SponsorBlock contributors, CC BY-NC-SA 4.0
+https://sponsor.ajay.app/
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+Segment timestamps are filtered locally. No remote scripts are loaded.

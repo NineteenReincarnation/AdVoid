@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "jsdom": "^31.2.0",
+    "prettier": "^3.10.2"
+  }
+}

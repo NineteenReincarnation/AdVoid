@@ -1,0 +1,15 @@
+node_modules/
+work/*
+!work/*.cjs
+!work/icons.py
+!work/package.py
+!work/package.json
+!work/package-lock.json
+*.zip
+*.pem
+*.key
+.env*
+*.log
+.DS_Store
+Thumbs.db
+__pycache__/
