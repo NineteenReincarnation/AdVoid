@@ -2,8 +2,7 @@
 globalThis.advoidExtras = (() => {
   const is = (h) =>
     location.hostname === h || location.hostname.endsWith("." + h);
-  let localTimer,
-    events,
+  let events,
     muted = new Map(),
     lastGesture = -Infinity;
   const signed =
@@ -90,31 +89,45 @@ globalThis.advoidExtras = (() => {
         ranges = [],
         done = new Set();
       const signal = events.signal;
+      let lastURL,
+        request = 0;
       const check = () => {
-        const url = new URL(location.href);
-        const p = url.searchParams.get("p");
-        const bv = url.pathname.match(/^\/video\/(BV\w{10})/)?.[1];
-        const id = is("bilibili.com")
-          ? bv
-            ? bv + (p && +p > 1 ? ":" + p : "")
-            : ""
-          : url.pathname === "/watch"
-            ? url.searchParams.get("v")
-            : url.pathname.match(/^\/(?:embed|shorts|live)\/([-\w]{11})/)?.[1];
-        if (id !== current) {
-          current = id;
-          done.clear();
-          ranges = [];
-          if (id)
-            chrome.runtime
-              .sendMessage({ op: "localRanges", id })
-              .then((r) => {
-                if (!signal.aborted && id === current && Array.isArray(r.data))
-                  ranges = r.data;
-              })
-              .catch(() => {});
+        if (lastURL !== location.href) {
+          lastURL = location.href;
+          const url = new URL(lastURL);
+          const p = url.searchParams.get("p");
+          const bv = url.pathname.match(/^\/video\/(BV\w{10})/)?.[1];
+          const id = is("bilibili.com")
+            ? bv
+              ? bv + (p && +p > 1 ? ":" + p : "")
+              : ""
+            : url.pathname === "/watch"
+              ? url.searchParams.get("v")
+              : url.pathname.match(
+                  /^\/(?:embed|shorts|live)\/([-\w]{11})/,
+                )?.[1];
+          if (id !== current) {
+            current = id;
+            done.clear();
+            ranges = [];
+            const token = ++request;
+            if (id)
+              chrome.runtime
+                .sendMessage({ op: "localRanges", id })
+                .then((r) => {
+                  if (
+                    !signal.aborted &&
+                    token === request &&
+                    Array.isArray(r.data)
+                  ) {
+                    ranges = r.data;
+                    check();
+                  }
+                })
+                .catch(() => {});
+          }
         }
-        if (!ranges.length) return;
+        if (!ranges.length || done.size === ranges.length) return;
         const v = document.querySelector(
           ".bpx-player-video-wrap video,.html5-video-player video,.bilibili-player-video video",
         );
@@ -139,7 +152,14 @@ globalThis.advoidExtras = (() => {
           }
       };
       check();
-      localTimer = setInterval(check, 350);
+      for (const type of [
+        "timeupdate",
+        "playing",
+        "loadedmetadata",
+        "seeked",
+        "yt-navigate-finish",
+      ])
+        on(type, check);
     }
     if (cfg.links)
       for (const k of ["click", "auxclick", "contextmenu"]) on(k, link);
@@ -169,7 +189,6 @@ globalThis.advoidExtras = (() => {
     muted.clear();
   }
   function stop() {
-    clearInterval(localTimer);
     events?.abort();
     unmute();
     lastGesture = -Infinity;
@@ -215,7 +234,9 @@ globalThis.advoidExtras = (() => {
       if (selector)
         for (const post of document.querySelectorAll(selector)) {
           if (
-            post.matches("[promoted],[data-promoted=true]") ||
+            post.matches(
+              '[promoted=""],[promoted="true" i],[promoted="1"],[data-promoted=true]',
+            ) ||
             post.querySelector(
               '[aria-label="Sponsored"],[aria-label="Promoted"],[aria-label="赞助内容"],[aria-label="推广"],[data-testid="promotedIndicator"],.sponsored-label,.ad-badge',
             )

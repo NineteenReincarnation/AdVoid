@@ -36,12 +36,26 @@ async function test() {
     b.muted = true;
     btn.getClientRects = () => [{}];
     btn.onclick = () => clicks++;
+    const timers = new Set();
+    const interval = w.setInterval.bind(w),
+      clear = w.clearInterval.bind(w);
+    w.setInterval = (cb, ms) => {
+      const id = interval(cb, ms);
+      timers.add(id);
+      return id;
+    };
+    w.clearInterval = (id) => {
+      timers.delete(id);
+      clear(id);
+    };
     w.eval(read("youtube.js"));
     await wait(10);
+    assert.equal(timers.size, 0);
     assert.equal(d.querySelector(".ytp-ad-overlay-slot").style.display, "none");
     assert.equal(note.style.display, "flex");
     a.parentElement.classList.add("ad-showing");
     await wait(20);
+    assert.equal(timers.size, 1);
     assert.equal(a.muted, true);
     assert.equal(a.playbackRate, 16);
     assert.equal(b.playbackRate, 0.75);
@@ -51,6 +65,7 @@ async function test() {
     assert.equal(clicks, 1);
     a.parentElement.classList.remove("ad-showing");
     await wait(15);
+    assert.equal(timers.size, 0);
     assert.equal(a.playbackRate, 1.5);
     assert.equal(a.muted, false);
     for (const v of [a, b]) v.parentElement.classList.add("ad-interrupting");
@@ -60,6 +75,7 @@ async function test() {
     settings = { enabled: true, video: false, annotations: true };
     notify({ op: "revision" });
     await wait(15);
+    assert.equal(timers.size, 0);
     assert.equal(a.playbackRate, 1.5);
     assert.equal(b.playbackRate, 0.75);
     assert.equal(b.muted, true);

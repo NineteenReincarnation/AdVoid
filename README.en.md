@@ -19,7 +19,7 @@ AdVoid blocks ad and tracking requests and hides pop-ups, sponsored posts, and e
 
 ## Installation
 
-1. Download `AdVoid-1.3.0.zip` from [Releases](https://github.com/NineteenReincarnation/AdVoid/releases/latest). Extract it to a folder you plan to keep.
+1. Download `AdVoid-*.zip` from [Releases](https://github.com/NineteenReincarnation/AdVoid/releases/latest). Extract it to a folder you plan to keep.
 2. Open `chrome://extensions/` in Chrome and turn on **Developer mode**.
 3. Click **Load unpacked** and select the `extension` folder containing `manifest.json`.
 4. Refresh any tabs you already had open. Pin AdVoid to the toolbar for quick access to site settings.

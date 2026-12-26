@@ -39,7 +39,161 @@ async function readLists(remote) {
   );
   return lists;
 }
+// Versioned storage layout. Global exact tokens and site selectors never share
+// a bucket. Hashes select candidates only; lookup always compares full keys.
+const indexVersion = 1;
+function hashKey(text) {
+  let h = 0;
+  for (let i = 0; i < text.length; i++)
+    h = (Math.imul(h, 31) + text.charCodeAt(i)) | 0;
+  return h;
+}
+function shardName(host) {
+  return "siteIndex" + (hashKey(host) & 127);
+}
+function packKeys(keys, size) {
+  if (!keys.length) return null;
+  const rows = Array(size).fill("");
+  for (const key of keys) rows[hashKey(key) & (size - 1)] += "|" + key;
+  return rows.map((row) => (row ? row + "|" : "")).join("\n");
+}
+function buildIndex(css, except, extra) {
+  const shards = Array.from({ length: 128 }, () => Object.create(null));
+  const global = {},
+    packed = {};
+  for (const [group, map] of Object.entries({
+    css,
+    except,
+    cookie: extra.cookie,
+    noise: extra.noise,
+    exceptions: extra.exceptions,
+  })) {
+    const common = (global[group] = Object.create(null));
+    for (const [host, values] of Object.entries(map)) {
+      if (host === "*" || host === "!user") {
+        common[host] = values;
+        continue;
+      }
+      const bucket = shards[hashKey(host) & 127];
+      (bucket[host] ??= {})[group] = values;
+    }
+    if (["css", "cookie", "noise"].includes(group)) {
+      const simple = [],
+        rest = [];
+      for (const q of common["*"] || [])
+        (/^[.#][\w-]+$/.test(q) ? simple : rest).push(q);
+      common["*"] = rest;
+      packed[group] = packKeys(simple, group === "css" ? 2048 : 512);
+    }
+  }
+  return {
+    indexVersion,
+    css: global.css,
+    except: global.except,
+    extra: {
+      cookie: global.cookie,
+      noise: global.noise,
+      exceptions: global.exceptions,
+      popup: packKeys(extra.popup, 512),
+      packed,
+    },
+    // One string per shard avoids cloning thousands of small nested objects
+    // across the storage boundary at install and update time.
+    ...Object.fromEntries(
+      shards.map((v, i) => ["siteIndex" + i, JSON.stringify(v)]),
+    ),
+  };
+}
+const recentShards = new Map();
+async function siteIndex(h, base) {
+  const hosts = [];
+  for (
+    let name = h;
+    name.includes(".");
+    name = name.slice(name.indexOf(".") + 1)
+  )
+    hosts.push(name);
+  const names = [...new Set(hosts.map(shardName))];
+  const missing = names.filter((key) => !recentShards.has(key));
+  const fresh = missing.length ? await db.get(missing) : {};
+  const result = {
+    css: { ...base.css },
+    except: { ...base.except },
+    cookie: { ...base.extra.cookie },
+    noise: { ...base.extra.noise },
+    exceptions: { ...base.extra.exceptions },
+  };
+  for (const host of hosts) {
+    const key = shardName(host),
+      bucket = recentShards.get(key) || (fresh[key] && JSON.parse(fresh[key]));
+    if (!bucket) continue;
+    recentShards.delete(key);
+    recentShards.set(key, bucket);
+    const row = bucket[host];
+    if (row)
+      for (const group of Object.keys(row)) result[group][host] = row[group];
+  }
+  while (recentShards.size > 8)
+    recentShards.delete(recentShards.keys().next().value);
+  return result;
+}
+function forPage(index, group, except, h) {
+  const { selectors, generic } = filtersForHost(index[group], index[except], h);
+  const skip = Object.values(index[except]).flat();
+  return {
+    selectors,
+    generic,
+    skip,
+    keys: skip.includes("$generichide") ? null : memory.extra.packed[group],
+  };
+}
+async function pageConfig(h) {
+  memory ??= await db.get(["c", "until", "indexVersion"]);
+  if (!memory.c) {
+    memory = null;
+    return { enabled: false };
+  }
+  if (memory.indexVersion !== indexVersion) {
+    await apply(memory.c, false, true);
+    return pageConfig(h);
+  }
+  if (memory.until > Date.now() || !memory.c.enabled) return { enabled: false };
+  const v = effective(memory.c, h);
+  if (!v.enabled) return { enabled: false };
+  if (!memory.css)
+    Object.assign(memory, await db.get(["css", "except", "extra"]));
+  if (v.swap && !("picture" in memory))
+    memory.picture = (await db.get("picture")).picture || null;
+  const index = await siteIndex(h, memory);
+  const main = v.clean
+    ? forPage(index, "css", "except", h)
+    : { selectors: [], generic: [] };
+  const more = [],
+    extras = [];
+  for (const group of ["cookie", "noise"]) {
+    if (group === "cookie" ? v.cookie === "off" : !v.distraction) continue;
+    const scoped = forPage(index, group, "exceptions", h);
+    more.push(...scoped.generic, ...scoped.selectors);
+    if (scoped.keys) extras.push(scoped.keys);
+  }
+  const { sites, custom, keywords, ...opts } = v;
+  return {
+    ...opts,
+    selectors: main.selectors,
+    generic: main.generic,
+    tokenKeys: main.keys,
+    tokenSkip: main.skip,
+    cookieRules: more,
+    extraKeys: extras,
+    extraSkip: Object.values(index.exceptions).flat(),
+    hasCustom: Boolean(custom?.trim()),
+    popupKeys: v.guard ? memory.extra.popup : null,
+    picture: v.swap ? memory.picture : null,
+  };
+}
+
 async function broadcast(values) {
+  if (values.indexVersion) recentShards.clear();
   memory = null;
   await db.set(values);
   const tabs = await chrome.tabs.query({});
@@ -49,7 +203,7 @@ async function broadcast(values) {
 }
 async function apply(raw, remote = false, force = false) {
   const c = validate(raw);
-  const prior = await db.get(["c", "size", "until"]);
+  const prior = await db.get(["c", "size", "until", "indexVersion"]);
   const paused = prior.until > Date.now();
   const networkKey = (v) =>
     JSON.stringify([
@@ -76,8 +230,15 @@ async function apply(raw, remote = false, force = false) {
     !remote &&
     prior.c &&
     prior.size != null &&
+    prior.indexVersion === indexVersion &&
     networkKey(c) === networkKey(prior.c)
   ) {
+    const behavior = ({ theme, accent, auto, ...rest }) => JSON.stringify(rest);
+    if (behavior(c) === behavior(prior.c)) {
+      await db.set({ c, error: "" });
+      if (memory) memory.c = c;
+      return;
+    }
     await broadcast({ c, error: "" });
     return;
   }
@@ -117,11 +278,12 @@ async function apply(raw, remote = false, force = false) {
     lists["fanboy-annoyance"] = await (
       await fetch(chrome.runtime.getURL("fanboy-annoyance.txt"))
     ).text();
-  const { rules, css, count } = compile(
+  const { rules, css, except, count } = compile(
     paused ? { ...c, enabled: false } : c,
     lists,
   );
   const extra = extras(lists);
+  const index = buildIndex(css, except, extra);
   const old = await dnr.getDynamicRules();
   await dnr.updateDynamicRules({
     removeRuleIds: old.map((r) => r.id),
@@ -138,8 +300,7 @@ async function apply(raw, remote = false, force = false) {
   await broadcast({
     c,
     hostVersions,
-    css,
-    extra,
+    ...index,
     lists,
     count,
     versions,
@@ -162,15 +323,34 @@ async function pause(until) {
     throw e;
   }
 }
-async function initialize() {
-  const { until } = await db.get("until");
+async function initialize(installed) {
+  const {
+    until,
+    c,
+    indexVersion: version,
+    size,
+  } = await db.get(["until", "c", "indexVersion", "size"]);
+  if (installed)
+    await db.set({ hasPicture: Boolean((await db.get("picture")).picture) });
   if (until > Date.now()) await chrome.alarms.create("resume", { when: until });
   else if (until) await db.set({ until: 0 });
   if (!(await chrome.alarms.get("refresh")))
     await chrome.alarms.create("refresh", { periodInMinutes: 1440 });
-  await apply((await db.get("c")).c || defaults, false, true);
+  if (
+    !installed &&
+    c &&
+    version === indexVersion &&
+    (!until || until > Date.now()) &&
+    (await dnr.getDynamicRules()).length === size
+  ) {
+    await chrome.action.setBadgeText({
+      text: until > Date.now() ? "Ⅱ" : c.enabled ? "" : "OFF",
+    });
+    return;
+  }
+  await apply(c || defaults, false, true);
 }
-chrome.runtime.onInstalled.addListener(() => queue(initialize));
+chrome.runtime.onInstalled.addListener(() => queue(() => initialize(true)));
 chrome.runtime.onStartup.addListener(() => queue(initialize));
 chrome.alarms.onAlarm.addListener((alarm) =>
   queue(async () => {
@@ -337,13 +517,9 @@ async function handle(m, s) {
     if (!/(^|\.)(bilibili\.com|youtube\.com|youtube-nocookie\.com)$/.test(h))
       return [];
     const { c, until, manual } = await db.get(["c", "until", "manual"]);
-    if (
-      !c ||
-      until > Date.now() ||
-      !effective(c, h).enabled ||
-      !effective(c, h).video
-    )
-      return [];
+    if (!manual) return [];
+    const v = c && effective(c, h);
+    if (!c || until > Date.now() || !v.enabled || !v.video) return [];
     return (
       manual
         ?.split("\n")
@@ -351,40 +527,7 @@ async function handle(m, s) {
         .map((x) => x.split(" ").slice(1).map(Number)) || []
     );
   }
-  if (m.op === "page") {
-    memory ??= await db.get(["c", "css", "picture", "extra", "until"]);
-    if (memory.until > Date.now()) return { enabled: false };
-    if (!memory.c) {
-      memory = null;
-      return { enabled: false };
-    }
-    const h = new URL(s.url).hostname;
-    const v = effective(memory.c, h);
-    let selectors = [];
-    for (let k = h; k.includes("."); k = k.slice(k.indexOf(".") + 1))
-      selectors.push(...(memory.css[k] || []));
-    const { sites, custom, ...opts } = v;
-    if (!v.enabled) return { ...opts, selectors: [], generic: [] };
-    return {
-      ...opts,
-      selectors: v.clean ? selectors : [],
-      generic: v.clean ? memory.css["*"] || [] : [],
-      popup: v.guard ? memory.extra?.popup || [] : [],
-      ...Object.fromEntries(
-        ["cookie", "noise"].map((group) => {
-          const map = memory.extra?.[group] || {};
-          const result = [];
-          if (group === "cookie" ? v.cookie !== "off" : v.distraction) {
-            result.push(...(map["*"] || []));
-            for (let k = h; k.includes("."); k = k.slice(k.indexOf(".") + 1))
-              result.push(...(map[k] || []));
-          }
-          return [group + "Rules", result];
-        }),
-      ),
-      picture: v.swap ? memory.picture : null,
-    };
-  }
+  if (m.op === "page") return pageConfig(new URL(s.url).hostname);
   if (m.op === "pick" && s.tab) {
     const h = new URL(s.url).hostname;
     if (!domain.test(h) || typeof m.q !== "string" || /[\r\n]/.test(m.q))
@@ -395,20 +538,35 @@ async function handle(m, s) {
     return;
   }
   if (!s.url?.startsWith(chrome.runtime.getURL(""))) throw Error("无权限");
-  const state = await db.get([
-    "c",
-    "size",
-    "until",
-    "manual",
-    "count",
-    "versions",
-    "hostVersions",
-    "sync",
-    "stats",
-    "error",
-    "updated",
-    "picture",
-  ]);
+  if (m.op === "domains")
+    return [...(byTab.get(m.tabId) || [])].sort((a, b) => b[1] - a[1]);
+  if (m.op === "state") await flush();
+  if (m.op === "state" && m.popup) {
+    const {
+      c = defaults,
+      stats,
+      until,
+      error,
+    } = await db.get(["c", "stats", "until", "error"]);
+    return { c: validate(c), stats, until, error };
+  }
+  const state =
+    m.op !== "state"
+      ? await db.get("c")
+      : await db.get([
+          "c",
+          "size",
+          "until",
+          "manual",
+          "count",
+          "versions",
+          "hostVersions",
+          "sync",
+          "stats",
+          "error",
+          "updated",
+          "hasPicture",
+        ]);
   const c = state.c || defaults;
   switch (m.op) {
     case "manual": {
@@ -436,11 +594,13 @@ async function handle(m, s) {
       return pause(Date.now() + 600000);
     case "resume":
       return pause(0);
-    case "domains":
-      return [...(byTab.get(m.tabId) || [])].sort((a, b) => b[1] - a[1]);
+
     case "state":
-      await flush();
-      return { ...state, c: validate(c), stats: (await db.get("stats")).stats };
+      return {
+        ...state,
+        c: validate(c),
+        picture: state.hasPicture ?? Boolean((await db.get("picture")).picture),
+      };
     case "save":
       return save(m.c);
     case "refresh":
@@ -458,7 +618,11 @@ async function handle(m, s) {
     case "image":
       if (m.data && !/^data:image\/(png|jpeg|webp);base64,/.test(m.data))
         throw Error("图片格式不支持");
-      return broadcast({ picture: m.data });
+      if (!c.swap && !Object.values(c.sites).some((site) => site.swap)) {
+        if (memory) delete memory.picture;
+        return db.set({ picture: m.data, hasPicture: !!m.data });
+      }
+      return broadcast({ picture: m.data, hasPicture: !!m.data });
   }
 }
 chrome.runtime.onMessage.addListener((m, s, reply) => {

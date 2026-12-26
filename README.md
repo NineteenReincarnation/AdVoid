@@ -19,7 +19,7 @@ AdVoid 会拦截广告和追踪请求，清理网页上的弹窗、推广卡片�
 
 ## 安装
 
-1. 从 [Releases](https://github.com/NineteenReincarnation/AdVoid/releases/latest) 下载 `AdVoid-1.3.0.zip`，解压到一个可以长期保留的目录。
+1. 从 [Releases](https://github.com/NineteenReincarnation/AdVoid/releases/latest) 下载 `AdVoid-*.zip`，解压到一个可以长期保留的目录。
 2. 在 Chrome 地址栏输入 `chrome://extensions/`，打开「开发者模式」。
 3. 点击「加载已解压的扩展程序」，选中包含 `manifest.json` 的 `extension` 文件夹。
 4. 刷新安装前打开的网页。建议把 AdVoid 固定到工具栏，方便随时调整本站设置。

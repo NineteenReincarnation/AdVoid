@@ -133,6 +133,16 @@ const resources = [
   "other",
 ];
 
+// Iterate large subscriptions without retaining a separate array of every line.
+function* linesOf(text) {
+  let start = 0;
+  while (start < text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    yield text.slice(start, text.charCodeAt(end - 1) === 13 ? end - 1 : end);
+    start = end + 1;
+  }
+}
 // Keep consent, opt-in annoyances and advertising independent of one another.
 function extras(lists) {
   const popup = new Set([
@@ -144,7 +154,8 @@ function extras(lists) {
   ]);
   const excluded = new Set();
   for (const list of [lists.easylist, lists.china]) {
-    for (const line of list.split(/\r?\n/)) {
+    for (const line of linesOf(list)) {
+      if (!line.endsWith("^$popup")) continue;
       const match = /^(@@)?\|\|([\w.-]+)\^\$popup$/.exec(line);
       if (match && domain.test(match[2]))
         (match[1] ? excluded : popup).add(match[2]);
@@ -153,8 +164,8 @@ function extras(lists) {
   for (const h of excluded) popup.delete(h);
   const index = { cookie: Object.create(null), noise: Object.create(null) };
   let group;
-  const exceptions = new Set();
-  for (const line of (lists["fanboy-annoyance"] || "").split(/\r?\n/)) {
+  const exceptions = Object.create(null);
+  for (const line of linesOf(lists["fanboy-annoyance"] || "")) {
     if (line.startsWith("! ***")) {
       group = line.includes("easylist_cookie")
         ? "cookie"
@@ -165,9 +176,12 @@ function extras(lists) {
     }
     if (!group || line.startsWith("!")) continue;
     if (line.includes("#@#")) {
-      exceptions.add(line.split("#@#")[1]);
+      const [hosts, q] = line.split("#@#");
+      for (const h of hosts.split(",").flatMap(ruleHosts))
+        (exceptions[h] ??= []).push(q);
       continue;
     }
+    if (!line.includes("##")) continue;
     const [hosts, q] = line.split("##");
     if (!q || q.length > 260 || /[{}]|:style|:xpath|:has-text|\+js\(/.test(q))
       continue;
@@ -196,15 +210,50 @@ function extras(lists) {
       if (!h || domain.test(h)) (index[group][h || "*"] ??= []).push(q);
   }
   for (const map of Object.values(index))
-    for (const h in map)
-      map[h] = [...new Set(map[h])].filter((q) => !exceptions.has(q));
-  return { ...index, popup: [...popup] };
+    for (const h in map) map[h] = [...new Set(map[h])];
+  return { ...index, exceptions, popup: [...popup] };
+}
+
+// ABP entity rules apply across a brand's regional domains, never to lookalikes.
+const regionalSites = {
+  amazon:
+    "com ca com.mx com.br co.uk de fr it es nl be se pl ie com.tr ae sa eg in com.au co.jp sg cn co.za",
+  ebay: "com ca com.au co.uk de fr it es ie at ch nl be pl com.hk com.sg",
+  google:
+    "com com.hk co.jp co.uk de fr ca com.au com.sg co.in com.tw co.kr it es nl com.br co.nz ch at pl co.id com.mx com.tr",
+  yahoo: "com co.jp co.uk com.tw com.hk",
+  msn: "com cn",
+};
+function ruleHosts(pattern) {
+  if (!pattern) return ["*"];
+  if (domain.test(pattern)) return [pattern];
+  const m = /^([\w.-]+)\.\*$/.exec(pattern);
+  const brand = m?.[1].split(".").pop();
+  if (!brand || !Object.hasOwn(regionalSites, brand)) return [];
+  return regionalSites[brand].split(" ").map((tld) => m[1] + "." + tld);
+}
+function filtersForHost(css, exceptions, h) {
+  const selectors = [...(css["!user"] || [])],
+    skip = new Set(exceptions?.["*"] || []);
+  for (let k = h; k.includes("."); k = k.slice(k.indexOf(".") + 1)) {
+    selectors.push(...(css[k] || []));
+    for (const q of exceptions?.[k] || []) skip.add(q);
+  }
+  const generic = css["*"] || [];
+  return {
+    selectors: [...new Set(selectors)].filter((q) => !skip.has(q)),
+    generic: skip.has("$generichide")
+      ? []
+      : skip.size
+        ? generic.filter((q) => !skip.has(q))
+        : generic,
+  };
 }
 function compile(c, lists) {
   const rules = [],
     groups = new Map(),
     css = Object.create(null),
-    except = new Set(),
+    except = Object.create(null),
     seen = new Set();
   let id = 1,
     count = 0;
@@ -218,8 +267,31 @@ function compile(c, lists) {
   }
   function parse(line, user) {
     if (!line || line.startsWith("!") || line.startsWith("[")) return true;
+    // Common domain-only subscriptions bypass option parsing. Preserve group
+    // insertion order and priority so the DNR output is identical.
+    if (!user && line.startsWith("||") && line.endsWith("^")) {
+      const host = line.slice(2, -1);
+      if (domain.test(host)) {
+        if (!seen.has(line)) {
+          seen.add(line);
+          const key = "[{},false,1]";
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(host);
+          count++;
+        }
+        return true;
+      }
+    }
+    const genericOff = /^@@\|\|([\w.-]+)\^\$generichide$/.exec(line);
+    if (genericOff && !user && domain.test(genericOff[1])) {
+      (except[genericOff[1]] ??= []).push("$generichide");
+      return true;
+    }
     if (line.includes("#@#")) {
-      except.add(line.split("#@#")[1]);
+      const [sites, q] = line.split("#@#");
+      const keys = sites.split(",").flatMap(ruleHosts);
+      if (!keys.length || !q) return false;
+      for (const h of keys) (except[h] ??= []).push(q);
       return true;
     }
     if (line.includes("##")) {
@@ -230,11 +302,27 @@ function compile(c, lists) {
         /[{}]|:style\(|:has-text\(|:matches-css|:xpath|\+js\(/.test(q)
       )
         return false;
-      if (!user && !hosts && !/^[.#][\w-]+$/.test(q)) return false;
-      for (const h of hosts.split(",")) {
-        if (h && !domain.test(h)) return false;
-      }
-      for (const h of hosts.split(",")) (css[h || "*"] ??= []).push(q);
+      if (
+        !user &&
+        !hosts &&
+        !/^[.#][\w-]+$/.test(q) &&
+        !/^(?:div)?\[(?:class|id)\^="(?:adDisplay-module|amp-ad-|div-gpt-ad|ad-wrap-|ad_sky|ad_slider|google_ads_iframe_|section-ad-banner|Adstyled__AdWrapper-|ad-div-|ad-position-|ad_position_|adngin-|adrotate_widgets-|adspot-|apn_native_ad_slot_|dfp-ad-|div-ads-|ezoic-pub-ad-|google_dfp_|gpt_ad_|lazyad-|sticky_ad_|vuukle-ad-|taboola-stream-)"\]$/.test(
+          q,
+        ) &&
+        !/^\[data-(?:ad-(?:cls|manager-id|module|name|width)|(?:desktop|mobile)-ad-id|dynamic-ads|freestar-ad|taboola-options|revive-zoneid)\](?:\[id\])?$/.test(
+          q,
+        ) &&
+        !/^\[data-(?:block-type="ad"|template-type="nativead"|id\^="div-gpt-ad"|testid(?:=|\^=)"(?:adBanner-wrapper|ad_testID|prism-ad-wrapper|section-AdRowBillboard|taboola-)")\]$/.test(
+          q,
+        )
+      )
+        return false;
+      const patterns = hosts.split(",");
+      if (hosts && patterns.some((h) => !h || h.startsWith("~"))) return false;
+      const keys = patterns.flatMap(ruleHosts);
+      if (!keys.length) return false;
+      for (const h of keys)
+        (css[user && h === "*" ? "!user" : h] ??= []).push(q);
       return true;
     }
     const allow = line.startsWith("@@");
@@ -304,12 +392,14 @@ function compile(c, lists) {
   });
   for (const name of ["easylist", "china", "easyprivacy"])
     if (c[{ easylist: "ads", china: "china", easyprivacy: "privacy" }[name]])
-      for (const s of lists[name].split("\n")) parse(s.trim(), false);
+      for (const s of linesOf(lists[name])) parse(s.trim(), false);
+  seen.clear();
   for (const [key, hosts] of groups) {
     const [cond, a, p] = JSON.parse(key);
     for (let i = 0; i < hosts.length; i += 800)
       add({ ...cond, requestDomains: hosts.slice(i, i + 800) }, a, p);
   }
+  groups.clear();
   if (c.guard)
     add({
       requestDomains: [
@@ -340,11 +430,11 @@ function compile(c, lists) {
   }
   for (const name of Object.keys(hostSources)) {
     if (!c[name]) continue;
-    const hosts = [
-      ...new Set(
-        (lists[name] || "").split(/\r?\n/).filter((h) => domain.test(h)),
-      ),
-    ];
+    const unique = new Set();
+    for (const h of linesOf(lists[name] || ""))
+      if (domain.test(h)) unique.add(h);
+    const hosts = [...unique];
+    unique.clear();
     if (hosts.length < 1000 || hosts.length > 450000)
       throw Error("域名订阅异常 " + name);
     count += hosts.length;
@@ -399,8 +489,7 @@ function compile(c, lists) {
       },
     });
   }
-  for (const h of Object.keys(css))
-    css[h] = css[h].filter((q) => !except.has(q));
+  for (const h of Object.keys(css)) css[h] = [...new Set(css[h])];
   if (rules.length > 30000) throw Error("超出 Chrome 规则配额，请减少订阅");
-  return { rules: c.enabled ? rules : [], css, count };
+  return { rules: c.enabled ? rules : [], css, except, count };
 }

@@ -103,6 +103,17 @@ async function test() {
   delete local.store.lists["fanboy-annoyance"];
   await chrome.runtime.onInstalled.fire();
   assert.ok(local.store.lists["fanboy-annoyance"]);
+  const installed = rules;
+  await chrome.runtime.onStartup.fire();
+  assert.equal(
+    rules,
+    installed,
+    "ordinary startup should reuse installed DNR rules",
+  );
+  assert.equal(
+    Object.keys(local.store).filter((k) => k.startsWith("siteIndex")).length,
+    128,
+  );
   const first = rules.length;
   assert.ok(first > 10000 && first < 30000);
   console.log("network", local.store.count, first);
@@ -121,6 +132,53 @@ async function test() {
   assert.ok(rules.some((r) => r.action.type === "allowAllRequests"));
   const page = (h) => call("page", {}, { url: "https://" + h, tab: { id: 1 } });
   assert.equal((await page("www.example.org")).data.enabled, false);
+  assert.equal(
+    run("memory.css"),
+    undefined,
+    "disabled site should not read global rules",
+  );
+  const generic = await page("www.bilibili.com");
+  assert.ok(generic.data.selectors.includes(".ad-report"));
+  assert.ok(generic.data.tokenKeys.length > 10000);
+  assert.ok(generic.data.popupKeys.includes("|popads.net|"));
+  for (let i = 0; i < 16; i++) await page("site" + i + ".test");
+  assert.ok(run("recentShards.size") <= 8);
+  assert.ok((await page("sub.test.org")).data.selectors.includes(".promo"));
+  const fake = run('packKeys([".Aa",".only","#sample"],8)');
+  assert.equal(run('hashKey(".Aa")===hashKey(".BB")'), true);
+  const optsPacked = {
+    ...generic.data,
+    selectors: [],
+    generic: [],
+    tokenKeys: fake,
+    tokenSkip: [".only"],
+    extraKeys: [],
+    cookieRules: [],
+  };
+  const wPacked = new JSDOM(
+    '<body><div class="Aa"></div><div class="BB"></div><div class="only"></div><div id="sample"></div>',
+    { runScripts: "outside-only", url: "https://test.org" },
+  ).window;
+  wPacked.chrome = {
+    runtime: {
+      onMessage: ev(),
+      sendMessage: async () => ({ data: optsPacked }),
+    },
+  };
+  wPacked.CSS = { supports: () => true };
+  wPacked.eval(read("page.js"));
+  await wait();
+  const displays = () =>
+    [...wPacked.document.body.children].map((el) => el.style.display);
+  assert.deepEqual(displays(), ["none", "", "", "none"]);
+  optsPacked.tokenSkip = [".Aa", "#sample"];
+  wPacked.chrome.runtime.onMessage.fire({ op: "revision" }, {}, () => {});
+  await wait();
+  assert.deepEqual(displays(), ["", "", "none", ""]);
+  wPacked.close();
+  console.log(
+    "startup, bounded shards, packed collisions, exceptions and revision OK",
+  );
   const embed = async (outer) =>
     (
       await call(
@@ -153,7 +211,19 @@ async function test() {
   assert.ok(local.store.updated);
   await call("sync", { on: true });
   assert.equal(sync.store.config.theme, "light");
+  let notifications = 0;
+  const send = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async () => {
+    notifications++;
+  };
   await call("save", { c: { ...raw, theme: "dark" } });
+  assert.equal(notifications, 0);
+  chrome.tabs.sendMessage = send;
+  await call("image", { data: "data:image/png;base64,YWJj" });
+  assert.equal((await call("state")).data.picture, true);
+  assert.equal((await call("state", { popup: true })).data.picture, undefined);
+  assert.equal((await page("test.org")).data.picture, null);
+  await call("image", { data: null });
   assert.equal(sync.store.config.theme, "dark");
   chrome.declarativeNetRequest.onRuleMatchedDebug.fire({
     rule: { ruleId: 1 },
@@ -163,6 +233,11 @@ async function test() {
   await call("pause");
   assert.equal(rules.length, 0);
   assert.equal((await page("www.example.org")).data.enabled, false);
+  assert.equal(
+    run("memory.css"),
+    undefined,
+    "disabled site should not read global rules",
+  );
   local.store.until = Date.now() - 1;
   await chrome.alarms.onAlarm.fire({ name: "resume" });
   assert.equal(rules.length, first);
@@ -356,7 +431,94 @@ async function test() {
   dom.window.close();
   console.log("DOM OK");
 }
-test().catch((e) => {
+// Run separately so forced garbage collection cannot affect the regression suite.
+// Storage bytes are JSON size estimates. CPU and heap include Node and jsdom.
+async function profile() {
+  if (!global.gc) throw Error("Run node --expose-gc work/test.cjs --profile");
+  let bytes = 0,
+    reads = 0;
+  chrome.declarativeNetRequest.getDynamicRules = async () =>
+    structuredClone(rules);
+  const prev = local.get;
+  local.get = async (keys) => {
+    const v = await prev(keys);
+    reads++;
+    bytes += Buffer.byteLength(JSON.stringify(v));
+    return v;
+  };
+  async function measure(label, fn) {
+    global.gc();
+    let start = process.cpuUsage(),
+      t = performance.now(),
+      mem = process.memoryUsage().heapUsed;
+    bytes = reads = 0;
+    await fn();
+    const cpu = process.cpuUsage(start);
+    const elapsed = performance.now() - t;
+    global.gc();
+    console.log(
+      label,
+      JSON.stringify({
+        cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+        ms: Math.round(elapsed),
+        heapKiB: Math.round((process.memoryUsage().heapUsed - mem) / 1024),
+        storageKiB: Math.round(bytes / 1024),
+        reads,
+      }),
+    );
+  }
+  await measure("install", () => chrome.runtime.onInstalled.fire());
+  await measure("startup", () => chrome.runtime.onStartup.fire());
+  const page = (h) => call("page", {}, { tab: { id: 1 }, url: "https://" + h });
+  await measure("cold", async () => {
+    const r = await page("www.bilibili.com");
+    if (r.error) throw Error(r.error);
+    console.log("payload bytes", Buffer.byteLength(JSON.stringify(r.data)));
+  });
+  await measure("warm x50", async () => {
+    for (let i = 0; i < 50; i++) await page("www.bilibili.com");
+  });
+  await measure("theme", () =>
+    call("save", { c: { ...local.store.c, theme: "dark" } }),
+  );
+  const data = (await page("www.bilibili.com")).data;
+  const windows = [];
+  await measure("12 pages", async () => {
+    for (let i = 0; i < 12; i++) {
+      const w = new JSDOM(
+        '<body><a><em>0</em></a><div class="ad-banner">ad</div><div class="bili-video-card"><span class="bili-video-card__info--badge">推广</span></div>',
+        { url: "https://www.bilibili.com", runScripts: "outside-only" },
+      ).window;
+      windows.push(w);
+      w.chrome = {
+        runtime: {
+          onMessage: ev(),
+          sendMessage: async (m) =>
+            m.op === "page" ? { data: JSON.parse(JSON.stringify(data)) } : {},
+        },
+      };
+      w.CSS = { supports: () => true };
+      w.eval(read("extras.js"));
+      w.eval(read("page.js"));
+      await wait(2);
+      assert.equal(
+        w.document.querySelector(".bili-video-card").style.display,
+        "none",
+      );
+    }
+  });
+
+  await measure("1200 text changes", async () => {
+    for (const w of windows) {
+      const label = w.document.querySelector("em");
+      for (let n = 0; n < 100; n++) label.textContent = String(n);
+    }
+    await wait(450);
+  });
+  for (const w of windows) w.close();
+}
+
+(process.argv.includes("--profile") ? profile() : test()).catch((e) => {
   console.error(e);
   process.exit(1);
 });

@@ -59,6 +59,10 @@ async function run() {
       '<table><tr class="zA" id="ad"><td data-ad-id="1">ad</td></tr><tr id="normal"><td>Sponsored</td></tr></table>',
     ],
     [
+      "www.reddit.com",
+      '<shreddit-post id="ad" promoted></shreddit-post><shreddit-post id="normal" promoted="false"></shreddit-post>',
+    ],
+    [
       "x.com",
       '<article data-testid="tweet" id="ad"><span aria-label="Promoted"></span></article><article id="normal">Promoted</article>',
     ],
@@ -141,10 +145,11 @@ async function run() {
     },
   };
   w.eval(read("youtube.js"));
-  await wait(440);
+  await wait(30);
   assert.equal(video.currentTime, 10);
   video.currentTime = 4;
-  await wait(400);
+  video.dispatchEvent(new w.Event("timeupdate"));
+  await wait(20);
   assert.equal(video.currentTime, 4);
   for (const el of w.document.querySelectorAll(
     "ytd-comments,ytd-video-renderer,ytd-reel-shelf-renderer",
@@ -177,7 +182,19 @@ async function run() {
   bv.currentTime = 4;
   bw.eval(read("extras.js"));
   bw.advoidExtras.start({ video: true });
-  await wait(420);
+  await wait(30);
+  assert.equal(bv.currentTime, 15);
+  bw.history.pushState({}, "", "?p=3");
+  bv.currentTime = 4;
+  bv.dispatchEvent(new bw.Event("timeupdate"));
+  await wait(20);
+  assert.equal(bv.currentTime, 4);
+  bw.history.pushState({}, "", "?p=2");
+  bv.currentTime = 1;
+  bv.dispatchEvent(new bw.Event("playing"));
+  await wait(20);
+  bv.currentTime = 5;
+  bv.dispatchEvent(new bw.Event("timeupdate"));
   assert.equal(bv.currentTime, 15);
   bw.advoidExtras.stop();
   bw.close();

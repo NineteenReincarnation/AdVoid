@@ -42,7 +42,15 @@
   function playback() {
     if (!options.video) return;
     const playing = new Set();
-    for (const player of document.querySelectorAll(adPlayer)) {
+    const players = document.querySelectorAll(adPlayer);
+    // Only active ad players need retries while the skip control loads.
+    if (players.length && interval == null)
+      interval = setInterval(playback, 300);
+    if (!players.length && interval != null) {
+      clearInterval(interval);
+      interval = null;
+    }
+    for (const player of players) {
       const v =
         player.querySelector("video.html5-main-video") ||
         player.querySelector("video");
@@ -104,32 +112,43 @@
   let previous = "",
     ranges = [],
     done = new Set(),
-    segmentTimer;
+    segmentEvents,
+    lastURL,
+    segmentRequest = 0;
   function segments() {
-    const url = new URL(location.href);
-    const id =
-      url.pathname === "/watch"
-        ? url.searchParams.get("v")
-        : url.pathname.match(/^\/(?:embed|shorts|live)\/([-\w]{11})/)?.[1];
-    if (id !== previous) {
-      previous = id;
-      ranges = [];
-      done.clear();
-      const n = generation;
-      if (/^[-\w]{11}$/.test(id || ""))
-        chrome.runtime
-          .sendMessage({ op: "segments", id })
-          .then((r) => {
-            if (previous === id && generation === n && Array.isArray(r.data))
-              ranges = r.data;
-          })
-          .catch(() => {});
+    if (lastURL !== location.href) {
+      lastURL = location.href;
+      const url = new URL(lastURL);
+      const id =
+        url.pathname === "/watch"
+          ? url.searchParams.get("v")
+          : url.pathname.match(/^\/(?:embed|shorts|live)\/([-\w]{11})/)?.[1];
+      if (id !== previous) {
+        previous = id;
+        ranges = [];
+        done.clear();
+        const n = ++segmentRequest;
+        if (/^[-\w]{11}$/.test(id || ""))
+          chrome.runtime
+            .sendMessage({ op: "segments", id })
+            .then((r) => {
+              if (
+                previous === id &&
+                segmentRequest === n &&
+                Array.isArray(r.data)
+              ) {
+                ranges = r.data;
+                segments();
+              }
+            })
+            .catch(() => {});
+      }
     }
+    if (!ranges.length || done.size === ranges.length) return;
     const v = document.querySelector(
       "#movie_player video.html5-main-video,.html5-video-player video",
     );
     if (
-      !ranges.length ||
       !v ||
       v.paused ||
       v.seeking ||
@@ -152,24 +171,12 @@
       }
     }
   }
+  let query = "",
+    words = [];
   function scan() {
     scheduled = null;
     playback();
-    const q = [
-      options.video && ads,
-      options.annotations && notes,
-      ...Object.entries(focus)
-        .filter(([k]) => options[k])
-        .map(([, q]) => q),
-    ]
-      .filter(Boolean)
-      .join(",");
-    const targets = new Set(q ? document.querySelectorAll(q) : []);
-    const words = (options.keywords || "")
-      .toLowerCase()
-      .split("\n")
-      .map((w) => w.trim())
-      .filter(Boolean);
+    const targets = new Set(query ? document.querySelectorAll(query) : []);
     if (words.length)
       for (const card of document.querySelectorAll(
         "ytd-video-renderer,ytd-compact-video-renderer,ytd-rich-item-renderer,yt-lockup-view-model",
@@ -209,7 +216,10 @@
   function stop() {
     ++generation;
     clearInterval(interval);
-    clearInterval(segmentTimer);
+    interval = null;
+    segmentEvents?.abort();
+    segmentRequest++;
+    lastURL = null;
     previous = "";
     ranges = [];
     done.clear();
@@ -221,6 +231,8 @@
       if (el.style.display === "none") el.style.setProperty("display", ...prev);
     hidden.clear();
     options = {};
+    query = "";
+    words = [];
   }
   async function start() {
     stop();
@@ -228,9 +240,35 @@
     const response = await chrome.runtime.sendMessage({ op: "youtube" });
     if (n !== generation || !response?.data?.enabled) return;
     options = response.data;
+    query = [
+      options.video && ads,
+      options.annotations && notes,
+      ...Object.entries(focus)
+        .filter(([k]) => options[k])
+        .map(([, q]) => q),
+    ]
+      .filter(Boolean)
+      .join(",");
+    words = (options.keywords || "")
+      .toLowerCase()
+      .split("\n")
+      .map((w) => w.trim())
+      .filter(Boolean);
+
     if (options.categories?.length) {
       segments();
-      segmentTimer = setInterval(segments, 350);
+      segmentEvents = new AbortController();
+      for (const type of [
+        "timeupdate",
+        "playing",
+        "loadedmetadata",
+        "seeked",
+        "yt-navigate-finish",
+      ])
+        document.addEventListener(type, segments, {
+          capture: true,
+          signal: segmentEvents.signal,
+        });
     }
     if (
       !options.video &&
@@ -240,6 +278,22 @@
     )
       return;
     observer = new MutationObserver((records) => {
+      // Time counters and subtitle text cannot change CSS matches.
+      if (
+        records.every(
+          (r) =>
+            r.type === "childList" &&
+            r.addedNodes.length === 1 &&
+            r.removedNodes.length === 1 &&
+            r.addedNodes[0].nodeType === 3 &&
+            r.removedNodes[0].nodeType === 3 &&
+            (!words.length ||
+              !r.target.closest?.(
+                "ytd-video-renderer,ytd-compact-video-renderer,ytd-rich-item-renderer,yt-lockup-view-model",
+              )),
+        )
+      )
+        return;
       if (
         records.some((r) => r.target.classList?.contains("html5-video-player"))
       )
@@ -262,7 +316,6 @@
       attributes: true,
       attributeFilter: ["class", "hidden", "disabled", "aria-disabled"],
     });
-    if (options.video) interval = setInterval(playback, 300);
     scan();
   }
   chrome.runtime.onMessage.addListener((m) => {

@@ -432,7 +432,7 @@ function render() {
   $("app").innerHTML = popup ? panel() : options();
 }
 async function load(msg = "") {
-  state = await api("state");
+  state = await api("state", { popup });
   c = structuredClone(state.c);
   render();
   if (state.until) {
